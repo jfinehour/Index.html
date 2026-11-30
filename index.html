@@ -3496,14 +3496,19 @@ function payoutForRank(rank, payoutTable) {
    highest-projected legal lineup. Counting how often each lineup comes
    out gives that group's duplicate structure.
 
-   Calibrated on two real DraftKings main-slate GPPs (12,247-entry single
-   entry and 7,927-entry 5-max): with ~14.5% of single-entry and ~10.5%
-   of multi-entry fields building this way (the rest effectively unique),
-   the model reproduces the real rate of duplicate lineups and the real
-   most-duplicated lineup (103 vs 117 copies; 49 vs 46).
+   Calibrated on real DraftKings GPPs: two main-slate (12,247-entry single
+   entry, 7,927-entry 5-max) and three Showdown (1,897 and 5,924 single
+   entry, 69,142 20-max). Shares in nearOptimalShare().
    ===================================================================== */
 const NEAR_OPT_SIGMA = 0.08;
-function nearOptimalShare(maxEntries) { return maxEntries === 1 ? 0.145 : 0.105; }
+let NEAR_OPT_CONSENSUS_SIGMA = 0;
+// Fitted on the lineups your projections favour (what Sim-built picks), weighting by how often the near-optimal
+// entrants build them. Showdown: the ownership-fitted model alone already matches real copies there, so the
+// near-optimal group adds little (3 DK Showdown GPPs: 1,897 / 5,924 single entry, 69,142 20-max).
+function nearOptimalShare(maxEntries, isShowdown = false) {
+  if (isShowdown) return maxEntries === 1 ? 0.03 : 0.005;
+  return maxEntries === 1 ? 0.11 : 0.07;
+}
 const _nearOptCache = new Map();
 function _projSig(players, opts) {
   let h = 2166136261;
@@ -3512,8 +3517,8 @@ function _projSig(players, opts) {
   return (h >>> 0).toString(36) + ":" + players.length;
 }
 function makeNearOptimalSampler(players, opts = {}) {
-  const { isShowdown = false, salaryCap = SALARY_CAP, flexEligible = FLEX_ELIGIBLE, sigma = NEAR_OPT_SIGMA, seed = 4242, minProj = 2 } = opts;
-  const key = _projSig(players, { isShowdown, salaryCap, flexEligible });
+  const { isShowdown = false, salaryCap = SALARY_CAP, flexEligible = FLEX_ELIGIBLE, sigma = NEAR_OPT_SIGMA, consensusSigma = NEAR_OPT_CONSENSUS_SIGMA, consensusBlock = 25, seed = 4242, minProj = 2 } = opts;
+  const key = _projSig(players, { isShowdown, salaryCap, flexEligible }) + ":" + sigma + ":" + consensusSigma;
   if (_nearOptCache.has(key)) return _nearOptCache.get(key);
   const POS = isShowdown ? null : ["QB", "RB", "WR", "TE", "DST"];
   const P = players.filter(p => p.proj >= minProj && p.salary > 0 && (isShowdown || POS.includes(p.position)));
@@ -3582,12 +3587,14 @@ function makeNearOptimalSampler(players, opts = {}) {
     };
   }
   const sigFn = isShowdown ? showdownSignature : signature;
-  const counts = new Map(); let total = 0;
+  const counts = new Map(); let total = 0, shift = null;
   const S = {
     key, n: () => total, counts,
     run(k) {
       for (let j = 0; j < k; j++) {
-        const v = P.map(p => p.proj * Math.exp(sigma * gauss() - sigma * sigma / 2));
+        // the field's shared read of each player differs from yours by an unknown amount (redrawn every block)
+        if (consensusSigma > 0 && total % consensusBlock === 0) shift = P.map(() => Math.exp(consensusSigma * gauss() - consensusSigma * consensusSigma / 2));
+        const v = P.map((p, i) => p.proj * (shift ? shift[i] : 1) * Math.exp(sigma * gauss() - sigma * sigma / 2));
         const arr = solve(v); if (!arr) continue;
         const sg = sigFn(arr); const e = counts.get(sg); if (e) e.c++; else counts.set(sg, { arr, c: 1 });
         total++;
@@ -6707,7 +6714,7 @@ if (typeof window !== "undefined") {
     const flexEligible = els.toggleTEFlex && !els.toggleTEFlex.checked ? new Set(["RB", "WR"]) : new Set(["RB", "WR", "TE"]);
     const vSig = state.vegasContext ? [...state.vegasContext.impliedTotal.entries()].sort().join(",") : "";
     const NO = state.nearOpt && state.nearOpt.n() > 0 && state.nearOptFor && state.nearOptFor.players === fieldPlayers && state.nearOptFor.isShowdown === !!isShowdown ? state.nearOpt : null;
-    const noShare = NO ? eng.nearOptimalShare(contestMaxEntries(c)) : null;
+    const noShare = NO ? eng.nearOptimalShare(contestMaxEntries(c), !!isShowdown) : null;
     const fieldKey = [c.totalEntries, fieldSampleSize, sharpShare, consensusShare, isShowdown, getSalaryCap(), seed, "rake", [...flexEligible].join(""), vSig, ownF, NO ? NO.key + "/" + NO.n() + "/" + noShare : ""].join("|");
     let field;
     if (state.fieldCache && state.fieldCache.players === fieldPlayers && state.fieldCache.key === fieldKey) {
@@ -7247,7 +7254,7 @@ if (typeof window !== "undefined") {
       ? `ownership (captain and flex${m.captainOwnership ? "" : " from total ownership"}, average miss ${m.ownErrPts.toFixed(1)} pts), salary use (${pc(m.salaryShare)} of lineups above $49,500) and team splits (${pc(m.fiveOne)} of lineups 5-1)`
       : `ownership (average miss ${m.ownErrPts.toFixed(2)} pts), salary use (${pc(m.salaryShare)} of lineups within $100 of the cap), QB stacks (${pc(m.stackRate)}) and bring-backs (${pc(m.bringBackRate)})${m.vegas ? ", with each game's stack pull scaled by its Vegas total" : " (load Vegas lines to weight stacks by game total)"}`;
     const no = m.nearOpt;
-    if (no) return `<b>Duplicates:</b> Calibrated on real DraftKings contest results. About ${pc(no.share)} of a ${no.maxEntries === 1 ? "single-entry" : "multi-entry"} field builds almost exactly to the projections, so ${no.n.toLocaleString()} entrants were simulated doing that (each with slightly different reads on players), producing ${no.distinct.toLocaleString()} distinct lineups; the more of them land on your lineup, the more copies you should expect. The rest of the field is modelled from your ${body}.`;
+    if (no) return `<b>Duplicates:</b> Calibrated on real DraftKings contest results. About ${no.share < 0.01 ? "0.5%" : pc(no.share)} of a ${no.maxEntries === 1 ? "single-entry" : "multi-entry"} field builds almost exactly to the projections, so ${no.n.toLocaleString()} entrants were simulated doing that (each with slightly different reads on players), producing ${no.distinct.toLocaleString()} distinct lineups; the more of them land on your lineup, the more copies you should expect. The rest of the field is modelled from your ${body}.`;
     return `<b>Duplicates:</b> each lineup's expected copies come from a model of how the whole field builds lineups, fitted to your ${body}. Expected copies = entries × the model's chance one entrant builds that exact lineup.`;
   }
   function sbSettings() {

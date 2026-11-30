@@ -1265,7 +1265,7 @@ table.carry td { padding: 4px 6px; border-bottom: 1px solid var(--line-soft); }
         <span class="hint" style="margin-top:-8px">High totals swing together more. Needs lines from the Optimizer tab.</span>
         <details class="adv"><summary>Field &amp; correlation</summary>
           <div class="form">
-            <div class="field"><label for="consensus">Consensus chalk weight <output id="consensusOut">15%</output></label><input type="range" id="consensus" min="0" max="40" step="5" value="15">
+            <div class="field" hidden><label for="consensus">Consensus chalk weight <output id="consensusOut">15%</output></label><input type="range" id="consensus" min="0" max="40" step="5" value="15">
               <span class="hint">Share of the field that converges on the most obvious builds, so chalky lineups split prizes the way they do in real contests.</span></div>
             <div class="field"><label for="fieldRes">Field resolution <output id="fieldResOut">35%</output></label><input type="range" id="fieldRes" min="5" max="60" step="1" value="35">
               <span class="hint" id="fieldResHint">Distinct opponent rosters standing in for the real field. Higher is more realistic and slower.</span></div>
@@ -3487,6 +3487,117 @@ function payoutForRank(rank, payoutTable) {
  * single time and reused across every lineup you want to check, rather
  * than rebuilt per-lineup.
  */
+/* =====================================================================
+   Near-optimal entrants. Real fields are mostly people building lineups
+   by hand from projections, and a share of them land almost exactly on
+   the best lineup the projections allow. Each simulated entrant here
+   takes the projections, applies a small personal noise (each player's
+   projection x a lognormal factor with sigma 0.08) and builds the
+   highest-projected legal lineup. Counting how often each lineup comes
+   out gives that group's duplicate structure.
+
+   Calibrated on two real DraftKings main-slate GPPs (12,247-entry single
+   entry and 7,927-entry 5-max): with ~14.5% of single-entry and ~10.5%
+   of multi-entry fields building this way (the rest effectively unique),
+   the model reproduces the real rate of duplicate lineups and the real
+   most-duplicated lineup (103 vs 117 copies; 49 vs 46).
+   ===================================================================== */
+const NEAR_OPT_SIGMA = 0.08;
+function nearOptimalShare(maxEntries) { return maxEntries === 1 ? 0.145 : 0.105; }
+const _nearOptCache = new Map();
+function _projSig(players, opts) {
+  let h = 2166136261;
+  const str = players.map(p => p.id + ":" + p.salary + ":" + (+p.proj).toFixed(2)).join(",") + "|" + (opts.isShowdown ? 1 : 0) + "|" + opts.salaryCap + "|" + [...(opts.flexEligible || FLEX_ELIGIBLE)].join("");
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36) + ":" + players.length;
+}
+function makeNearOptimalSampler(players, opts = {}) {
+  const { isShowdown = false, salaryCap = SALARY_CAP, flexEligible = FLEX_ELIGIBLE, sigma = NEAR_OPT_SIGMA, seed = 4242, minProj = 2 } = opts;
+  const key = _projSig(players, { isShowdown, salaryCap, flexEligible });
+  if (_nearOptCache.has(key)) return _nearOptCache.get(key);
+  const POS = isShowdown ? null : ["QB", "RB", "WR", "TE", "DST"];
+  const P = players.filter(p => p.proj >= minProj && p.salary > 0 && (isShowdown || POS.includes(p.position)));
+  const n = P.length, rng = mulberry32(seed);
+  const gauss = () => { let u = 0, v = 0; while (!u) u = rng(); while (!v) v = rng(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  const NEG = -1e18;
+  let solve;
+  if (!isShowdown) {
+    const U = 100, cap = Math.floor(salaryCap / U), S = cap + 1, sal = P.map(p => Math.round(p.salary / U)), pos = P.map(p => p.position);
+    const fx = [], qbs = [], dsts = []; P.forEach((p, i) => (p.position === "QB" ? qbs : p.position === "DST" ? dsts : fx).push(i));
+    const combos = ["RB", "WR", "TE"].filter(x => flexEligible.has(x)).map(x => [2 + (x === "RB"), 3 + (x === "WR"), 1 + (x === "TE")]);
+    const ST = 60, dp = new Float64Array(ST * S), prev = new Float64Array(ST * S), choice = new Uint8Array(fx.length * ST * S);
+    const qd = new Float64Array(S), qdA = new Int32Array(S), bq = new Float64Array(S), bqs = new Int32Array(S);
+    solve = (v) => {
+      qd.fill(NEG); qdA.fill(-1);
+      for (const q of qbs) for (const d of dsts) { const s0 = sal[q] + sal[d]; if (s0 <= cap && v[q] + v[d] > qd[s0]) { qd[s0] = v[q] + v[d]; qdA[s0] = q * 10000 + d; } }
+      let m = NEG, ms = -1; for (let x = 0; x < S; x++) { if (qd[x] > m) { m = qd[x]; ms = x; } bq[x] = m; bqs[x] = ms; }
+      dp.fill(NEG); dp[0] = 0; choice.fill(0);
+      for (let li = 0; li < fx.length; li++) {
+        const i = fx[li], si = sal[i], vi = v[i], pr = pos[i] === "RB" ? 0 : pos[i] === "WR" ? 1 : 2;
+        prev.set(dp);
+        for (let r = 0; r <= 3; r++) for (let w = 0; w <= 4; w++) for (let t = 0; t <= 2; t++) {
+          const nr = r + (pr === 0), nw = w + (pr === 1), nt = t + (pr === 2); if (nr > 3 || nw > 4 || nt > 2 || nr + nw + nt > 7) continue;
+          const a = ((r * 5 + w) * 3 + t) * S, stb = (nr * 5 + nw) * 3 + nt, b = stb * S, cb = (li * ST + stb) * S;
+          for (let x = cap - si; x >= 0; x--) { const y0 = prev[a + x]; if (y0 === NEG) continue; const y = y0 + vi; if (y > dp[b + x + si]) { dp[b + x + si] = y; choice[cb + x + si] = 1; } }
+        }
+      }
+      let best = NEG, bs = -1, bst = -1, bqq = -1;
+      for (const [r, w, t] of combos) { const st = (r * 5 + w) * 3 + t, b = st * S; for (let x = 0; x <= cap; x++) { const y0 = dp[b + x]; if (y0 === NEG) continue; const rem = cap - x; if (bq[rem] === NEG) continue; const y = y0 + bq[rem]; if (y > best) { best = y; bs = x; bst = st; bqq = bqs[rem]; } } }
+      if (bst < 0) return null;
+      const out = []; let st = bst, x = bs;
+      for (let li = fx.length - 1; li >= 0 && st > 0; li--) {
+        if (!choice[(li * ST + st) * S + x]) continue;
+        const i = fx[li]; out.push(P[i]);
+        let r = Math.floor(st / 15), w = Math.floor(st / 3) % 5, t = st % 3; const pr = pos[i] === "RB" ? 0 : pos[i] === "WR" ? 1 : 2;
+        if (pr === 0) r--; else if (pr === 1) w--; else t--; st = (r * 5 + w) * 3 + t; x -= sal[i];
+      }
+      const a = qdA[bqq]; out.push(P[Math.floor(a / 10000)], P[a % 10000]);
+      return out.length === 9 ? out : null;
+    };
+  } else {
+    // captain + five FLEX in one pass: state (FLEX taken 0..5, captain taken 0/1, salary in $50 units)
+    const U = 50, cap = Math.floor(salaryCap / U), S = cap + 1, fs = P.map(p => Math.round(p.salary / U)), cs = P.map(p => Math.round(p.salary * 1.5 / U));
+    const ST = 12, dp = new Float64Array(ST * S), prev = new Float64Array(ST * S), choice = new Uint8Array(n * ST * S); // 1 = FLEX, 2 = captain
+    solve = (v) => {
+      dp.fill(NEG); dp[0] = 0; choice.fill(0);
+      for (let i = 0; i < n; i++) {
+        prev.set(dp);
+        for (let k = 0; k <= 5; k++) for (let c = 0; c <= 1; c++) {
+          const a = (k * 2 + c) * S; 
+          if (k < 5) { const b = ((k + 1) * 2 + c), si = fs[i]; for (let x = cap - si; x >= 0; x--) { const y0 = prev[a + x]; if (y0 === NEG) continue; const y = y0 + v[i]; if (y > dp[b * S + x + si]) { dp[b * S + x + si] = y; choice[(i * ST + b) * S + x + si] = 1; } } }
+          if (c === 0) { const b = (k * 2 + 1), si = cs[i]; for (let x = cap - si; x >= 0; x--) { const y0 = prev[a + x]; if (y0 === NEG) continue; const y = y0 + 1.5 * v[i]; if (y > dp[b * S + x + si]) { dp[b * S + x + si] = y; choice[(i * ST + b) * S + x + si] = 2; } } }
+        }
+      }
+      let best = NEG, bx = -1; const fin = (5 * 2 + 1) * S;
+      for (let x = 0; x <= cap; x++) if (dp[fin + x] > best) { best = dp[fin + x]; bx = x; }
+      if (bx < 0) return null;
+      const out = []; let k = 5, c = 1, x = bx;
+      for (let i = n - 1; i >= 0 && (k > 0 || c > 0); i--) {
+        const ch = choice[(i * ST + (k * 2 + c)) * S + x];
+        if (ch === 1) { out.push({ ...P[i], isCaptain: false }); k--; x -= fs[i]; }
+        else if (ch === 2) { out.push({ ...P[i], isCaptain: true }); c--; x -= cs[i]; }
+      }
+      if (out.length !== 6 || new Set(out.map(p => p.team)).size < 2) return null; // both teams required
+      return [out.find(p => p.isCaptain), ...out.filter(p => !p.isCaptain)];
+    };
+  }
+  const sigFn = isShowdown ? showdownSignature : signature;
+  const counts = new Map(); let total = 0;
+  const S = {
+    key, n: () => total, counts,
+    run(k) {
+      for (let j = 0; j < k; j++) {
+        const v = P.map(p => p.proj * Math.exp(sigma * gauss() - sigma * sigma / 2));
+        const arr = solve(v); if (!arr) continue;
+        const sg = sigFn(arr); const e = counts.get(sg); if (e) e.c++; else counts.set(sg, { arr, c: 1 });
+        total++;
+      }
+    },
+  };
+  _nearOptCache.set(key, S);
+  return S;
+}
+
 function buildSyntheticField(players, opts) {
   let {
     totalEntries, fieldSampleSize = 400, seed = 1,
@@ -3497,7 +3608,7 @@ function buildSyntheticField(players, opts) {
     // How hard casual entrants push to spend the cap (see buildFieldArchetype / buildShowdownFieldArchetype).
     // Classic 100: ~42% of lineups at exactly $50,000 and ~2 in 3 within $100 (DraftKings Milly Maker fields).
     // Showdown 1000: about half of lineups above $49,500 (DraftKings flagship Showdown fields).
-    salaryTau = null, vegasContext = null,
+    salaryTau = null, vegasContext = null, nearOptimal = null, nearOptimalShare = null,
   } = opts;
   if (salaryTau == null) salaryTau = isShowdown ? 1000 : 100;
 
@@ -3515,7 +3626,7 @@ function buildSyntheticField(players, opts) {
   }
   const concentration = concSum > 0 ? concOwn / concSum : 13;
   const chalkScale = (autoScaleConsensus && !isShowdown) ? Math.min(3, Math.max(0.5, Math.pow(concentration / 13, 2))) : 1;
-  consensusShare = Math.min(0.45, consensusShare * Math.sqrt(chalkScale));
+  if (!(nearOptimal && nearOptimalShare != null)) consensusShare = Math.min(0.45, consensusShare * Math.sqrt(chalkScale));
   consensusCount = Math.round(consensusCount * Math.max(1, chalkScale));
 
   // "Naive" opponents: sampled independently per slot, proportional to real
@@ -3615,7 +3726,15 @@ function buildSyntheticField(players, opts) {
     return p.proj * (1 + ownVal / 100); // rewards being BOTH good and popular
   };
   const consensusSeed = (seed * 3 + 1) >>> 0;
-  const consensusLineups = isShowdown
+  // With a near-optimal sample, its lineups replace the fixed "consensus" builds: that share of the field is
+  // spread over the lineups the near-optimal entrants actually produced, in proportion to how often.
+  let nearOptKept = null;
+  if (nearOptimal && nearOptimal.n() > 0 && nearOptimalShare != null) {
+    const all = [...nearOptimal.counts.values()].sort((a, b) => b.c - a.c);
+    nearOptKept = all.slice(0, 800);
+    consensusShare = nearOptimalShare;
+  }
+  const consensusLineups = nearOptKept ? nearOptKept.map(e => e.arr) : isShowdown
     ? generateShowdownTopN(players, consensusScoreFn, consensusCount, { attempts: 500, seed: consensusSeed, salaryCap })
     : generateTopN(players, consensusScoreFn, consensusCount, { attempts: 500, seed: consensusSeed, salaryCap, flexEligible });
 
@@ -3629,7 +3748,9 @@ function buildSyntheticField(players, opts) {
   const decayRatio = 0.8;
   const rawDecayWeights = consensusLineups.map((_, i) => Math.pow(decayRatio, i));
   const rawDecaySum = rawDecayWeights.reduce((a, b) => a + b, 0) || 1;
-  const consensusWeights = rawDecayWeights.map(w => (w / rawDecaySum) * consensusEntryShare);
+  const consensusWeights = nearOptKept
+    ? (() => { const kt = nearOptKept.reduce((a, e) => a + e.c, 0) || 1; return nearOptKept.map(e => (e.c / kt) * consensusEntryShare); })()
+    : rawDecayWeights.map(w => (w / rawDecaySum) * consensusEntryShare);
 
   const archetypes = [...consensusLineups, ...dupedNaive.map(a => a.arr), ...keptSingles.map(a => a.arr), ...sharpLineups];
   const archetypeWeights = [
@@ -3678,6 +3799,7 @@ function buildSyntheticField(players, opts) {
   for (const [sig, a] of archetypeCounts) rawCounts.set(sig, a.count);
   const dupInfo = {
     isShowdown, nCons: consensusLineups.length, nNaive: rankedNaive.length, nSharp: sharpLineups.length,
+    nearOpt: nearOptKept ? { sampler: nearOptimal, share: nearOptimalShare } : null,
     rawCounts, draws, accept: draws / Math.max(1, attempts), naiveEntryShare,
     sd: isShowdown ? { pool: players, salaryCap, salaryTau, herdShare, herdExp, weights: sdWeights } : null,
   };
@@ -4066,9 +4188,18 @@ function estimateDupes(userLineups, field, opts = {}) {
     // Rosters the opponent field carries explicitly (matched archetypes) count toward that expectation, not on top.
     const N1 = Math.max(0, totalEntries - 1);
     const matchW = new Map(); archetypes.forEach((a, i) => { const k = sigFn(a); matchW.set(k, (matchW.get(k) || 0) + archetypeWeights[i]); });
+    const NO = D && D.nearOpt;
     const res = userLineups.map(arr => {
       const lp = field.dupModel.logProb(arr);
       const lam = isFinite(lp) ? N1 * Math.exp(lp) : 0;
+      if (NO) {
+        // near-optimal entrants: their share of the field x how often they produced exactly this lineup;
+        // everyone else: their share x the ownership model's chance
+        const e = NO.sampler.counts.get(sigFn(arr)), tot = NO.sampler.n() || 1;
+        const near = e ? N1 * NO.share * e.c / tot : 0;
+        const exp_ = near + (1 - NO.share) * lam;
+        return { det: 0, casual: exp_ * mult, model: exp_, near };
+      }
       const det = matchW.get(sigFn(arr)) || 0;
       return { det: det * mult, casual: Math.max(0, lam - det) * mult, model: lam };
     });
@@ -4172,6 +4303,9 @@ function simulateContestROIMulti(userLineups, field, opts) {
   const totalW = archetypeWeights.reduce((s, w) => s + w, 0);
   const top1Rank = Math.max(1, Math.round(0.01 * totalW)), top10Rank = Math.max(1, Math.round(0.10 * totalW));
   const winCount = new Array(L).fill(0), top1Count = new Array(L).fill(0), top10Count = new Array(L).fill(0);
+  // finishes by payout band (top 0.1% / to 1% / to 10% / rest of the paid places / unpaid), for the smoothed ROI
+  const top01Rank = Math.max(1, Math.round(0.001 * totalW));
+  const bandCount = userLineups.map(() => new Float64Array(5));
   const bk = userLineups.map(() => [0, 0, 0, 0]); // payout earned from: 1st / top 1% / top 10% / other cashes
 
   // Every unique player across the user's lineup AND every field archetype,
@@ -4251,10 +4385,19 @@ function simulateContestROIMulti(userLineups, field, opts) {
     if (fr < 1e-9 || g < 1) return a0;
     return (1 - fr) * a0 + fr * rangeSum(cum, r0, r0 + g0) / (g0 + 1);
   };
+  // Average prize per payout band. "Smoothed ROI" pays every finish the average of its band instead of its exact
+  // place: a 1st and a 9th in the top 0.1% count alike. That cuts most of the luck out of a lineup's estimate (a
+  // handful of 1st places no longer decide it) while still weighting finishes exactly as this contest's prize pool
+  // does: a top-heavy Milly rewards the top 0.1%, a flat small field rewards the top 10% and the cash line.
+  const bandAvg = (() => {
+    const cuts = [[1, top01Rank], [top01Rank + 1, top1Rank], [top1Rank + 1, top10Rank], [top10Rank + 1, Math.max(top10Rank, lastPaid)]];
+    return cuts.map(([a, b]) => (b < a ? 0 : rangeSum(cumPay, a, b) / (b - a + 1)));
+  })();
   const nU = uniqP.length;
   const pScore = new Float64Array(nU);
   const topSum = userIdx.map(ix => new Float64Array(ix.length));
   const record = (li, rank, pay) => {
+    bandCount[li][rank <= top01Rank ? 0 : rank <= top1Rank ? 1 : rank <= top10Rank ? 2 : rank <= lastPaid ? 3 : 4]++;
     if (rank <= 1) winCount[li]++;
     if (rank <= top1Rank) { top1Count[li]++; const ix = userIdx[li], ts = topSum[li]; for (let q = 0; q < ix.length; q++) ts[q] += pScore[ix[q]]; }
     if (rank <= top10Rank) top10Count[li]++;
@@ -4356,6 +4499,13 @@ function simulateContestROIMulti(userLineups, field, opts) {
       winPct: (winCount[li] / n) * 100,
       top1Pct: (top1Count[li] / n) * 100,
       top10Pct: (top10Count[li] / n) * 100,
+      top01Pct: (bandCount[li][0] / n) * 100,
+      // band-smoothed ROI, with this lineup's duplicate cost applied in proportion
+      roiSmoothPct: (() => {
+        const b = bandCount[li]; const pay = (b[0] * bandAvg[0] + b[1] * bandAvg[1] + b[2] * bandAvg[2] + b[3] * bandAvg[3]) / n;
+        const ratio = totalPayoutUnique[li] > 0 ? totalPayout[li] / totalPayoutUnique[li] : 1;
+        return ((pay * ratio - entryFee) / entryFee) * 100;
+      })(),
       bk: { win: bk[li][0] / n, top1: bk[li][1] / n, top10: bk[li][2] / n, cash: bk[li][3] / n },
       topN: top1Count[li],
       topAvg: top1Count[li] ? Array.from(topSum[li], v => v / top1Count[li]) : null,
@@ -4625,7 +4775,7 @@ const DFSEngine = {
   overlapCount, generateTopN, generateCorrelatedLineups,
   solveExactOptimal, boundedKnapsackTable, convolve, reconstruct, parseVegasLines, swapNeighbors,
   parseOddsApiResponse, nflTeamNameToAbbr, simulateLineups, boxMullerZ, splitNormalFromZ,
-  parsePayoutTable, parseContestEntryCount, payoutForRank, estimateDupes, showdownFieldProb, getDupModel, fitShowdownDupModel, fitClassicDupModel, simulateContestROI, simulateContestROIMulti, makeCorrelatedSampler, slotOwnership, buildSyntheticField,
+  parsePayoutTable, parseContestEntryCount, payoutForRank, estimateDupes, showdownFieldProb, getDupModel, fitShowdownDupModel, fitClassicDupModel, simulateContestROI, simulateContestROIMulti, makeCorrelatedSampler, slotOwnership, makeNearOptimalSampler, nearOptimalShare, buildSyntheticField,
   showdownStructureOk, showdownSplitAllowed, buildShowdownScenarioPool,
   buildFieldArchetype, buildShowdownFieldArchetype, weightedRandomPick,
   solveExactShowdownOptimal, buildShowdownLineup, swapShowdownNeighbors, generateShowdownTopN,
@@ -5999,6 +6149,7 @@ if (typeof window !== "undefined") {
     const fieldSampleSize = resolveFieldSize(sbs.fieldPct, c.totalEntries);
     const iterations = Math.min(1500, sbs.runs);
     const SB = Math.floor(Math.random() * 1e6);
+    await ensureNearOpt(false);
     const field = getContestField(c, { fieldSampleSize, sharpShare: sbs.sharp / 100, consensusShare: sbs.cons / 100, isShowdown: false, seed: 1 + SB });
     const simBase = { payoutTable: c.payoutTable, entryFee: c.entryFee, iterations, vegasContext: state.vegasContext };
     const evalMany = (arrs) => eng.simulateContestROIMulti(arrs, field, { ...simBase, seed: 101 + SB });
@@ -6012,7 +6163,8 @@ if (typeof window !== "undefined") {
     const soft = (v) => v > hi ? hi + 0.15 * (v - hi) : v < lo ? lo + 0.15 * (v - lo) : v;
     const sr = stat(res.map(r => soft(r.roiTruePct))), st = stat(res.map(r => r.top1Pct)), st10 = stat(res.map(r => r.top10Pct || 0));
     // stabilized blend: raw simulated ROI alone is the noisiest signal, so top 1% and top 10% rates share the ranking
-    const scorer = (r) => 0.4 * (soft(r.roiTruePct) - sr.m) / sr.sd + 0.3 * (r.top1Pct - st.m) / st.sd + 0.3 * ((r.top10Pct || 0) - st10.m) / st10.sd;
+    const smS = stat(res.map(r => r.roiSmoothPct || 0));
+    const scorer = (r) => 0.5 * (soft(r.roiTruePct) - sr.m) / sr.sd + 0.5 * ((r.roiSmoothPct || 0) - smS.m) / smS.sd;
     list.forEach(x => { x.score = scorer(x.res); });
     // one round of simulation-checked swaps around the best
     setStatus(`Tuning ${TYPE_LABEL[type]} lineups to ${c.label}: improving the best with player swaps…`); setProg(75); await tick();
@@ -6518,25 +6670,61 @@ if (typeof window !== "undefined") {
   }
 
   /** Builds (or reuses a cached) synthetic opponent field for the given contest. */
+  // Which ownership column describes a contest's field: the projections' "Small Field" numbers for contests of
+  // up to 5,000 entries, "Large Field" above that (when the file has both).
+  function contestOwnField(c) {
+    const ps = state.players || [];
+    const hasBoth = ps.some(p => Math.abs((p.ownLarge || 0) - (p.own || 0)) > 0.05);
+    return hasBoth && c && c.totalEntries <= 5000 ? "own" : "ownLarge";
+  }
+  // Contest entry limit from its label / description ("Single entry", "5 entry max", "Max 150 entries per user").
+  function contestMaxEntries(c) {
+    const t = ((c && c.label) || "") + " " + ((c && c.rawText) || "");
+    let m = t.match(/max\s+(\d+)\s+entr/i) || t.match(/(\d+)\s*-?\s*entry\s+max/i);
+    if (m) return parseInt(m[1], 10);
+    if (/single[\s-]*entry/i.test(t)) return 1;
+    return 150;
+  }
+  // Near-optimal entrants (calibrated on real DK contests): sampled once per slate, in chunks so the page stays responsive.
+  async function ensureNearOpt(isShowdown, onProgress) {
+    const fieldPlayers = state.generationPool || state.players;
+    if (!fieldPlayers || !fieldPlayers.length) return null;
+    const flexEligible = els.toggleTEFlex && !els.toggleTEFlex.checked ? new Set(["RB", "WR"]) : new Set(["RB", "WR", "TE"]);
+    const S = eng.makeNearOptimalSampler(fieldPlayers, { isShowdown, salaryCap: getSalaryCap(), flexEligible });
+    const target = 2000;
+    while (S.n() < target) {
+      S.run(isShowdown ? 100 : 40);
+      if (onProgress) onProgress(Math.min(1, S.n() / target));
+      await new Promise(r => setTimeout(r, 0));
+      if (S.n() === 0 && S.counts.size === 0) break; // nothing buildable
+    }
+    state.nearOpt = S; state.nearOptFor = { players: fieldPlayers, isShowdown };
+    return S;
+  }
   function getContestField(c, { fieldSampleSize, sharpShare, consensusShare, isShowdown, seed = 1 }) {
     const fieldPlayers = state.generationPool || state.players;
+    const ownF = contestOwnField(c);
     const flexEligible = els.toggleTEFlex && !els.toggleTEFlex.checked ? new Set(["RB", "WR"]) : new Set(["RB", "WR", "TE"]);
     const vSig = state.vegasContext ? [...state.vegasContext.impliedTotal.entries()].sort().join(",") : "";
-    const fieldKey = [c.totalEntries, fieldSampleSize, sharpShare, consensusShare, isShowdown, getSalaryCap(), seed, "rake", [...flexEligible].join(""), vSig].join("|");
+    const NO = state.nearOpt && state.nearOpt.n() > 0 && state.nearOptFor && state.nearOptFor.players === fieldPlayers && state.nearOptFor.isShowdown === !!isShowdown ? state.nearOpt : null;
+    const noShare = NO ? eng.nearOptimalShare(contestMaxEntries(c)) : null;
+    const fieldKey = [c.totalEntries, fieldSampleSize, sharpShare, consensusShare, isShowdown, getSalaryCap(), seed, "rake", [...flexEligible].join(""), vSig, ownF, NO ? NO.key + "/" + NO.n() + "/" + noShare : ""].join("|");
     let field;
     if (state.fieldCache && state.fieldCache.players === fieldPlayers && state.fieldCache.key === fieldKey) {
       field = state.fieldCache.field; // same inputs as last run — reuse the built field
     } else {
       field = eng.buildSyntheticField(fieldPlayers, {
         totalEntries: c.totalEntries, fieldSampleSize, seed, sharpShare, consensusShare,
-        ownershipField: "ownLarge", isShowdown, salaryCap: getSalaryCap(),
+        ownershipField: ownF, isShowdown, salaryCap: getSalaryCap(),
         rakeOwnership: true, // calibrate the FULL blended field (casual + sharp + consensus) to the published ownership
         flexEligible, vegasContext: state.vegasContext, // the duplicate model uses both
+        nearOptimal: NO, nearOptimalShare: noShare,
       });
       state.fieldCache = { players: fieldPlayers, key: fieldKey, field };
     }
     state.fieldInfo = field.info || null;
     state.dupModelInfo = field.dupModel ? { ...field.dupModel.info, isShowdown: field.dupModel.isShowdown } : null;
+    if (state.dupModelInfo) state.dupModelInfo.nearOpt = NO ? { share: noShare, maxEntries: contestMaxEntries(c), n: NO.n(), distinct: NO.counts.size } : null;
     return field;
   }
 
@@ -6678,7 +6866,7 @@ if (typeof window !== "undefined") {
     };
     const genMain = Math.min(ctx.maxStack, ctx.maxMainTeam > 0 ? ctx.maxMainTeam : 99), genOther = Math.min(ctx.maxStack, ctx.maxOtherTeam > 0 ? ctx.maxOtherTeam : 99);
     const baseGen = {
-      poolAttempts: 1500, ownershipField: "ownLarge", salaryCap, minSalary, ceilingWeight: parseInt(els.sliderCeilingWeight.value, 10) / 100,
+      poolAttempts: 1500, ownershipField: contestOwnField(c), salaryCap, minSalary, ceilingWeight: parseInt(els.sliderCeilingWeight.value, 10) / 100,
       boosts: ruleBoosts(), ownershipWeight: parseInt(els.sliderLargeOwn.value, 10) / 100, maxExposureFraction: 0.7,
     };
     const gcommonW = () => ({ ...baseGen, flexEligible, vegasContext: state.vegasContext, maxMainTeam: genMain, maxOtherTeam: genOther, secondaryStackSize: 0, tertiaryStackSize: 0 });
@@ -6714,6 +6902,7 @@ if (typeof window !== "undefined") {
         });
         // heavier ownership fade, and one-at-a-time exclusion of each 20%+ owned player
         eng.generateShowdownCorrelated(pool, 100, { ...baseGen, ownershipWeight: 1.0, poolAttempts: 2500, seed: 77 + pp * 1000, structure: cfg(4) }).forEach(r => addCand(r.arr));
+        for (const [ow, sd] of [[0.1, 61], [0.3, 62]]) eng.generateShowdownCorrelated(pool, 80, { ...baseGen, ownershipWeight: ow, poolAttempts: 2500, seed: sd + pp * 1000, structure: cfg(4) }).forEach(r => addCand(r.arr, "chalk"));
         chalkNames.forEach((cp, ci) => {
           try { eng.generateShowdownCorrelated(pool.filter(q => q.id !== cp.id), 25, { ...baseGen, poolAttempts: 900, seed: 90 + ci + pp * 1000, structure: cfg(4) }).forEach(r => addCand(r.arr)); } catch (e) { /* skip */ }
         });
@@ -6728,6 +6917,10 @@ if (typeof window !== "undefined") {
         });
         // heavier ownership fade than the sidebar slider (true leverage builds)
         eng.generateCorrelatedLineups(pool, 150, { ...gcommon, ownershipWeight: 1.0, poolAttempts: 3500, seed: 77 + pp * 1000, bringBackShare: 0.5, stackTeams: ctx.allowedTeams ? [...ctx.allowedTeams] : [], stackSize: Math.min(3, ctx.maxStack) }).forEach(r => addCand(r.arr));
+        // light ownership fade: chalk-heavy builds, which flat small-field payouts can favor
+        for (const [ow, cnt, sd] of [[0.1, 120, 61], [0.3, 120, 62]]) {
+          try { eng.generateCorrelatedLineups(pool, cnt, { ...gcommon, ownershipWeight: ow, poolAttempts: 3000, seed: sd + pp * 1000, bringBackShare: 0.4, stackTeams: ctx.allowedTeams ? [...ctx.allowedTeams] : [], stackSize: Math.min(3, ctx.maxStack) }).forEach(r => addCand(r.arr, "chalk")); } catch (e) { /* skip */ }
+        }
         // chalk-exclusion recipe: build with each 20%+ owned player removed, one at a time, so no-chalk lineups get scored too
         chalkNames.forEach((cp, ci) => {
           try { eng.generateCorrelatedLineups(pool.filter(q => q.id !== cp.id), 30, { ...gcommon, poolAttempts: 1200, seed: 90 + ci + pp * 1000, bringBackShare: 0.5, stackTeams: ctx.allowedTeams ? [...ctx.allowedTeams] : [], stackSize: Math.min(3, ctx.maxStack) }).forEach(r => addCand(r.arr)); } catch (e) { /* skip */ }
@@ -6785,6 +6978,8 @@ if (typeof window !== "undefined") {
     stages.push(async () => {
       statusEl.textContent = `Scoring ${cands.size.toLocaleString()} candidates in the contest simulation${passes > 1 ? " (" + passes + " passes, each with its own field and random slates)" : ""}…`;
       // each pass gets its own sampled opponent field and its own random slates; results are averaged
+      await ensureNearOpt(isShowdown, f => { statusEl.textContent = `Modelling how the field builds from these projections… ${Math.round(f * 100)}%`; });
+      statusEl.textContent = `Scoring ${cands.size.toLocaleString()} candidates in the contest simulation…`;
       fields = [];
       for (let pp = 0; pp < passes; pp++) fields.push(getContestField(c, { fieldSampleSize, sharpShare, consensusShare, isShowdown, seed: 1 + pp + SB }));
       field = fields[0];
@@ -6795,8 +6990,8 @@ if (typeof window !== "undefined") {
         for (let pp = 0; pp < passes; pp++) {
           if (pp > 0) { statusEl.textContent = `Pass ${pp + 1} of ${passes}…`; await new Promise(r => setTimeout(r, 15)); }
           const r = eng.simulateContestROIMulti(arrs, fields[pp], { ...simBase, seed: 101 + pp + SB });
-          if (!acc) acc = r.map(x => ({ cashRatePct: x.cashRatePct / passes, roiPct: x.roiPct / passes, roiCappedPct: x.roiCappedPct / passes, roiTruePct: x.roiTruePct / passes, roiUniquePct: (x.roiUniquePct || 0) / passes, winAdjPct: x.winAdjPct / passes, dupEst: x.dupEst / passes, top1Pct: x.top1Pct / passes, top10Pct: (x.top10Pct || 0) / passes, winPct: x.winPct / passes }));
-          else r.forEach((x, i) => { acc[i].top10Pct += (x.top10Pct || 0) / passes; acc[i].cashRatePct += x.cashRatePct / passes; acc[i].roiPct += x.roiPct / passes; acc[i].roiCappedPct += x.roiCappedPct / passes; acc[i].roiTruePct += x.roiTruePct / passes; acc[i].roiUniquePct += (x.roiUniquePct || 0) / passes; acc[i].winAdjPct += x.winAdjPct / passes; acc[i].dupEst += x.dupEst / passes; acc[i].top1Pct += x.top1Pct / passes; acc[i].winPct += x.winPct / passes; });
+          if (!acc) acc = r.map(x => ({ cashRatePct: x.cashRatePct / passes, roiPct: x.roiPct / passes, roiCappedPct: x.roiCappedPct / passes, roiTruePct: x.roiTruePct / passes, roiUniquePct: (x.roiUniquePct || 0) / passes, roiSmoothPct: (x.roiSmoothPct || 0) / passes, top01Pct: (x.top01Pct || 0) / passes, winAdjPct: x.winAdjPct / passes, dupEst: x.dupEst / passes, top1Pct: x.top1Pct / passes, top10Pct: (x.top10Pct || 0) / passes, winPct: x.winPct / passes }));
+          else r.forEach((x, i) => { acc[i].top10Pct += (x.top10Pct || 0) / passes; acc[i].cashRatePct += x.cashRatePct / passes; acc[i].roiPct += x.roiPct / passes; acc[i].roiCappedPct += x.roiCappedPct / passes; acc[i].roiTruePct += x.roiTruePct / passes; acc[i].roiUniquePct += (x.roiUniquePct || 0) / passes; acc[i].roiSmoothPct += (x.roiSmoothPct || 0) / passes; acc[i].top01Pct += (x.top01Pct || 0) / passes; acc[i].winAdjPct += x.winAdjPct / passes; acc[i].dupEst += x.dupEst / passes; acc[i].top1Pct += x.top1Pct / passes; acc[i].winPct += x.winPct / passes; });
         }
         return acc;
       };
@@ -6815,12 +7010,18 @@ if (typeof window !== "undefined") {
         const tr = res.map(r => r.roiTruePct).sort((x, y) => x - y);
         const tlo = tr[Math.floor(tr.length * 0.01)], thi = tr[Math.min(tr.length - 1, Math.floor(tr.length * 0.99))];
         const clampT = (v) => v > thi ? thi + 0.15 * (v - thi) : v < tlo ? tlo + 0.15 * (v - tlo) : v;
+        const smv = res.map(r => r.roiSmoothPct || 0).sort((x, y) => x - y);
+        const slo = smv[Math.floor(smv.length * 0.02)], shi = smv[Math.min(smv.length - 1, Math.floor(smv.length * 0.98))];
+        const clampS = (v) => { v = v || 0; return v > shi ? shi + 0.15 * (v - shi) : v < slo ? slo + 0.15 * (v - slo) : v; };
+        const ss = stat(res.map(r => clampS(r.roiSmoothPct)));
         const sc = stat(res.map(r => r.cashRatePct)), sr = stat(res.map(r => clampR(r.roiPct))), st1 = stat(res.map(r => r.top1Pct)), st10 = stat(res.map(r => r.top10Pct || 0)), sw = stat(res.map(r => r.winPct)), stt = stat(res.map(r => clampT(r.roiTruePct))), swa = stat(res.map(r => r.winAdjPct));
         return (r) => {
           const zc = (r.cashRatePct - sc.m) / sc.sd, zr = (clampR(r.roiPct) - sr.m) / sr.sd, z1 = (r.top1Pct - st1.m) / st1.sd, z10 = ((r.top10Pct || 0) - st10.m) / st10.sd, zw = (r.winPct - sw.m) / sw.sd;
           const ztr = (clampT(r.roiTruePct) - stt.m) / stt.sd, zwa = (r.winAdjPct - swa.m) / swa.sd;
           // win rate is zero for most candidates, so break ties with top 1% rate
-          return metric === "cash" ? zc : metric === "top1" ? z1 : metric === "win" ? zw + 0.02 * z1 : metric === "true" ? 0.4 * ztr + 0.3 * z1 + 0.3 * z10 : metric === "winAdj" ? zwa + 0.02 * ztr : 0.4 * zr + 0.3 * z1 + 0.3 * z10;
+          const zs = (clampS(r.roiSmoothPct) - ss.m) / ss.sd;
+          // ROI: half the raw ROI, half the band-smoothed ROI (same contest payouts, far less luck)
+          return metric === "cash" ? zc : metric === "top1" ? z1 : metric === "win" ? zw + 0.02 * z1 : metric === "true" ? 0.5 * ztr + 0.5 * zs : metric === "winAdj" ? zwa + 0.02 * ztr : 0.5 * zr + 0.5 * zs;
         };
       };
       scorer = makeScorer(res);
@@ -6850,7 +7051,7 @@ if (typeof window !== "undefined") {
     // the merely good: with thousands of candidates the top of the list is partly luck, and which lineups get lucky
     // changes from run to run. So leaders are re-scored on independent opponent fields and fresh slates, and every
     // lineup's numbers are the average of everything it has run. x.w = slates backing it, x.tier = re-tests survived.
-    const MERGE_KEYS = ["cashRatePct", "roiPct", "roiCappedPct", "roiTruePct", "roiUniquePct", "winAdjPct", "dupEst", "top1Pct", "top10Pct", "winPct"];
+    const MERGE_KEYS = ["cashRatePct", "roiPct", "roiCappedPct", "roiTruePct", "roiUniquePct", "roiSmoothPct", "top01Pct", "winAdjPct", "dupEst", "top1Pct", "top10Pct", "winPct"];
     const byRank = (x, y) => ((y.tier || 0) - (x.tier || 0)) || (y.score - x.score);
     const mkCtx = (k, it) => {
       const f = getContestField(c, { fieldSampleSize, sharpShare, consensusShare, isShowdown, seed: 54 + k + SB });
@@ -6985,7 +7186,7 @@ if (typeof window !== "undefined") {
         bestCash: avg(best, "cashRatePct"), bestTop1: avg(best, "top1Pct"), bestWin: avg(best, "winPct"), bestRoi: avg(best, "roiPct"), bestTrue: avg(best, "roiUniquePct"), replaced, short: Math.max(0, nTarget - picked.length),
         oosCash: avg(oosMine, "cashRatePct"), oosRoi: avg(oosMine, "roiPct"), oosCap: avg(oosMine, "roiCappedPct"), oosTrue: avg(oosMine, "roiUniquePct"), oosTop1: avg(oosMine, "top1Pct"), oosWin: avg(oosMine, "winPct"),
         inCash: avg(picked.map(x => x.res), "cashRatePct"), inRoi: avg(picked.map(x => x.res), "roiPct"), cmp,
-        finalists: finalInfo, qbRushN: qbR ? qbR.size : 0, breadth: sbs.breadth, srcCounts: picked.reduce((m, x) => { m[x.src || "base"] = (m[x.src || "base"] || 0) + 1; return m; }, {}), srcPool: [...cands.values()].reduce((m, x) => { m[x.src || "base"] = (m[x.src || "base"] || 0) + 1; return m; }, {}),
+        finalists: finalInfo, qbRushN: qbR ? qbR.size : 0, ownF: contestOwnField(c), entries: c.totalEntries, breadth: sbs.breadth, srcCounts: picked.reduce((m, x) => { m[x.src || "base"] = (m[x.src || "base"] || 0) + 1; return m; }, {}), srcPool: [...cands.values()].reduce((m, x) => { m[x.src || "base"] = (m[x.src || "base"] || 0) + 1; return m; }, {}),
         res: oosMine, contestId: c.id, fieldAvg: fieldAverages(field), oosIters: Math.min(4000, iterations * 3),
       };
     });
@@ -7045,6 +7246,8 @@ if (typeof window !== "undefined") {
     const body = m.isShowdown
       ? `ownership (captain and flex${m.captainOwnership ? "" : " from total ownership"}, average miss ${m.ownErrPts.toFixed(1)} pts), salary use (${pc(m.salaryShare)} of lineups above $49,500) and team splits (${pc(m.fiveOne)} of lineups 5-1)`
       : `ownership (average miss ${m.ownErrPts.toFixed(2)} pts), salary use (${pc(m.salaryShare)} of lineups within $100 of the cap), QB stacks (${pc(m.stackRate)}) and bring-backs (${pc(m.bringBackRate)})${m.vegas ? ", with each game's stack pull scaled by its Vegas total" : " (load Vegas lines to weight stacks by game total)"}`;
+    const no = m.nearOpt;
+    if (no) return `<b>Duplicates:</b> Calibrated on real DraftKings contest results. About ${pc(no.share)} of a ${no.maxEntries === 1 ? "single-entry" : "multi-entry"} field builds almost exactly to the projections, so ${no.n.toLocaleString()} entrants were simulated doing that (each with slightly different reads on players), producing ${no.distinct.toLocaleString()} distinct lineups; the more of them land on your lineup, the more copies you should expect. The rest of the field is modelled from your ${body}.`;
     return `<b>Duplicates:</b> each lineup's expected copies come from a model of how the whole field builds lineups, fitted to your ${body}. Expected copies = entries × the model's chance one entrant builds that exact lineup.`;
   }
   function sbSettings() {
@@ -7629,6 +7832,7 @@ if (typeof window !== "undefined") {
       for (let ci = 0; ci < contests.length; ci++) {
         const c = contests[ci];
         msg(`Contest ${ci + 1} of ${contests.length}: building the field for ${c.label}…`); await tick();
+        if (ci === 0) await ensureNearOpt(sd, f => msg(`Modelling how the field builds from these projections… ${Math.round(f * 100)}%`));
         const field = getContestField(c, { fieldSampleSize: resolveFieldSize(st.fieldPct, c.totalEntries), sharpShare: st.sharp / 100, consensusShare: st.cons / 100, isShowdown: sd, seed: runSeed % 100000 + 7 });
         if (ci === 0) {
           let fw = 0, fp = 0, fo = 0; const byId = new Map(simPlayers.map(p => [p.id, p]));
@@ -7830,7 +8034,7 @@ if (typeof window !== "undefined") {
     stats.hidden = false;
     const hasBest = B.bestRoi != null;
     stats.innerHTML = [["Avg cash", pctFmt(hasBest ? B.bestCash : B.oosCash)], ["Avg top 1%", pctFmt(hasBest ? B.bestTop1 : B.oosTop1)], ["Avg win", pctFmt(hasBest ? B.bestWin : B.oosWin)], ["Avg ROI", sg(hasBest ? B.bestRoi : B.oosRoi) + "%"], ...(hasBest ? [["Fresh-check ROI", sg(B.oosRoi) + "%"]] : []), ...((hasBest ? B.bestTrue : B.oosTrue) != null ? [["Avg ROI if unique", sg(hasBest ? B.bestTrue : B.oosTrue) + "%"]] : []), ["Lineups", B.count]].map(([t, v]) => `<div class="stat"><span>${t}</span><b>${v}</b></div>`).join("");
-    note.innerHTML = `<div class="simnote"><b>Optimized for:</b> ${{ cash: "cash rate", top1: "top 1% rate", win: "win rate", roi: "ROI", true: "True ROI (uncapped, duplicates split prizes)", winAdj: "win rate (duplicate-adjusted)" }[B.metric] || "ROI"} in <b>${escapeHtml(B.contest || "the first contest")}</b>. ${B.bestRoi != null ? `Each lineup's numbers combine every slate it was simulated on (${(B.rows[0] && B.rows[0].slates || 0).toLocaleString()} or more): the search, its re-tests and a final <b>fresh check</b> on new slates that played no part in picking it. Any lineup whose combined ROI came out at zero or below was replaced${B.replaced ? ` (${B.replaced} replacement${B.replaced === 1 ? "" : "s"} this run)` : " (none needed this run)"}${B.short ? `; ${B.short} slot${B.short === 1 ? "" : "s"} could not be filled with a positive lineup under your exposure rules` : ""}. The fresh check alone is the least biased figure, so the "Fresh check" column and tile are shown too: lineups chosen because they simulated well will tend to come in lower on new slates, and one lineup's ROI swings a lot because it rests on a few big finishes.` : `Every number below comes from a <b>fresh simulation</b> (new random slates, 3× the runs) that did not pick these lineups; the search itself saw an average cash rate of ${pctFmt(B.inCash)}, so the gap to ${pctFmt(B.oosCash)} is the luck that selection baked in.`} Searching a model finds its blind spots as readily as real edges, so treat ROI with suspicion.${B.qbRushN ? ` QB props were applied for ${B.qbRushN} quarterback${B.qbRushN === 1 ? "" : "s"}: the more a QB scores by running, the less his pass catchers rise and fall with him.` : ""}${B.finalists ? ` Leaders were re-tested twice before the picks were made: the top ${B.finalists.K1 || B.finalists.K} on a second opponent field, then the top ${B.finalists.K} on a third (${B.finalists.runs.toLocaleString()} simulated slates each in total).` : ""}${B.breadth === "wide" && B.srcCounts ? (() => { const L = { base: "standard builds", swap: "swaps", random: "random-weight builds", contrarian: "contrarian stacks", optimal: "sim-optimal seeds", guided: "sim-guided builds", wideswap: "wide swaps", game: "game stacks" }; const off = (B.srcCounts.random || 0) + (B.srcCounts.contrarian || 0) + (B.srcCounts.optimal || 0) + (B.srcCounts.guided || 0) + (B.srcCounts.wideswap || 0); return `<br><b>Wide search:</b> ${off} of ${B.count} picks came from off-the-board sources (` + Object.entries(B.srcCounts).map(([k, v]) => `${v} ${L[k] || k}`).join(", ") + `), from ${B.evaluated.toLocaleString()} candidates scored (` + Object.entries(B.srcPool || {}).map(([k, v]) => `${v} ${L[k] || k}`).join(", ") + `).`; })() : ""}</div>
+    note.innerHTML = `<div class="simnote"><b>Optimized for:</b> ${{ cash: "cash rate", top1: "top 1% rate", win: "win rate", roi: "ROI", true: "True ROI (uncapped, duplicates split prizes)", winAdj: "win rate (duplicate-adjusted)" }[B.metric] || "ROI"} in <b>${escapeHtml(B.contest || "the first contest")}</b>. ${B.bestRoi != null ? `Each lineup's numbers combine every slate it was simulated on (${(B.rows[0] && B.rows[0].slates || 0).toLocaleString()} or more): the search, its re-tests and a final <b>fresh check</b> on new slates that played no part in picking it. Any lineup whose combined ROI came out at zero or below was replaced${B.replaced ? ` (${B.replaced} replacement${B.replaced === 1 ? "" : "s"} this run)` : " (none needed this run)"}${B.short ? `; ${B.short} slot${B.short === 1 ? "" : "s"} could not be filled with a positive lineup under your exposure rules` : ""}. The fresh check alone is the least biased figure, so the "Fresh check" column and tile are shown too: lineups chosen because they simulated well will tend to come in lower on new slates, and one lineup's ROI swings a lot because it rests on a few big finishes.` : `Every number below comes from a <b>fresh simulation</b> (new random slates, 3× the runs) that did not pick these lineups; the search itself saw an average cash rate of ${pctFmt(B.inCash)}, so the gap to ${pctFmt(B.oosCash)} is the luck that selection baked in.`} Searching a model finds its blind spots as readily as real edges, so treat ROI with suspicion.${B.ownF ? ` This contest's field (${(B.entries || 0).toLocaleString()} entries) uses your <b>${B.ownF === "own" ? "Small Field" : "Large Field"}</b> ownership, and lineups are ranked on its own prize structure: half raw ROI, half ROI with each finish paid its payout band's average (top 0.1% / top 1% / top 10% / other cashes).` : ""}${B.qbRushN ? ` QB props were applied for ${B.qbRushN} quarterback${B.qbRushN === 1 ? "" : "s"}: the more a QB scores by running, the less his pass catchers rise and fall with him.` : ""}${B.finalists ? ` Leaders were re-tested twice before the picks were made: the top ${B.finalists.K1 || B.finalists.K} on a second opponent field, then the top ${B.finalists.K} on a third (${B.finalists.runs.toLocaleString()} simulated slates each in total).` : ""}${B.breadth === "wide" && B.srcCounts ? (() => { const L = { base: "standard builds", swap: "swaps", random: "random-weight builds", contrarian: "contrarian stacks", optimal: "sim-optimal seeds", guided: "sim-guided builds", wideswap: "wide swaps", game: "game stacks", chalk: "light-fade builds" }; const off = (B.srcCounts.random || 0) + (B.srcCounts.contrarian || 0) + (B.srcCounts.optimal || 0) + (B.srcCounts.guided || 0) + (B.srcCounts.wideswap || 0); return `<br><b>Wide search:</b> ${off} of ${B.count} picks came from off-the-board sources (` + Object.entries(B.srcCounts).map(([k, v]) => `${v} ${L[k] || k}`).join(", ") + `), from ${B.evaluated.toLocaleString()} candidates scored (` + Object.entries(B.srcPool || {}).map(([k, v]) => `${v} ${L[k] || k}`).join(", ") + `).`; })() : ""}</div>
       <div style="overflow-x:auto"><table class="plain"><thead><tr><th>Same fresh slates, all buckets</th><th class="n">Avg cash</th><th class="n">Top 1%</th><th class="n">Win</th><th class="n">ROI</th><th class="n">ROI if unique</th></tr></thead><tbody><tr style="font-weight:600"><td>Sim-Built</td><td class="n">${pctFmt(B.oosCash)}</td><td class="n">${pctFmt(B.oosTop1)}</td><td class="n">${pctFmt(B.oosWin)}</td><td class="n">${sg(B.oosRoi)}%</td><td class="n">${B.oosTrue != null ? sg(B.oosTrue) + "%" : "—"}</td></tr>${B.cmp.map(r => `<tr><td>${escapeHtml(r.name)}</td><td class="n">${pctFmt(r.cash)}</td><td class="n">${pctFmt(r.top1)}</td><td class="n">${pctFmt(r.win)}</td><td class="n">${sg(r.roi)}%</td><td class="n">${r.tru != null ? sg(r.tru) + "%" : "—"}</td></tr>`).join("")}</tbody></table></div><div class="simnote"><b>Duplicates:</b> "Dupes" is the expected number of other entries holding that exact lineup. Every ROI here already splits prizes with them; "ROI if unique" is what the lineup would return if nobody else had it, so the gap is what duplication is expected to cost. ${dupModelNote().replace("<b>Duplicates:</b> ", "")}</div>`;
     if (B.res && B.fieldAvg) {
       const dr = B.res.map((x, i) => ({ arr: state.results.sim[i], proj: lineupProj(state.results.sim[i]), c: [x] }));

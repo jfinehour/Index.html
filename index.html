@@ -3496,8 +3496,8 @@ function payoutForRank(rank, payoutTable) {
    highest-projected legal lineup. Counting how often each lineup comes
    out gives that group's duplicate structure.
 
-   Calibrated on real DraftKings GPPs: two main-slate (12,247-entry single
-   entry, 7,927-entry 5-max) and three Showdown (1,897 and 5,924 single
+   Calibrated on real DraftKings GPPs: five main-slate across two slates
+   (2,158 / 12,247 / 12,250 single entry, 7,927 5-max, 196,449 20-max) and three Showdown (1,897 and 5,924 single
    entry, 69,142 20-max). Shares in nearOptimalShare().
    ===================================================================== */
 const NEAR_OPT_SIGMA = 0.08;
@@ -3507,7 +3507,9 @@ let NEAR_OPT_CONSENSUS_SIGMA = 0;
 // near-optimal group adds little (3 DK Showdown GPPs: 1,897 / 5,924 single entry, 69,142 20-max).
 function nearOptimalShare(maxEntries, isShowdown = false) {
   if (isShowdown) return maxEntries === 1 ? 0.03 : 0.005;
-  return maxEntries === 1 ? 0.11 : 0.07;
+  // Classic varies a lot by slate: Main Slate 1 fitted 11% single entry / 7% multi; Main Slate 2 (22 teams, flatter
+  // projections, field converged on other lineups) fitted ~1.5% / 0.6%. Geometric middle of the two slates.
+  return maxEntries === 1 ? 0.045 : 0.025;
 }
 const _nearOptCache = new Map();
 function _projSig(players, opts) {

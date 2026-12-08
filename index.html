@@ -3506,10 +3506,12 @@ let NEAR_OPT_CONSENSUS_SIGMA = 0;
 // entrants build them. Showdown: the ownership-fitted model alone already matches real copies there, so the
 // near-optimal group adds little (3 DK Showdown GPPs: 1,897 / 5,924 single entry, 69,142 20-max).
 // Showdown share falls with field size (both Showdown slates: the smaller contest fitted higher), ~ N^-0.5.
-// Fitted on 5 Showdown GPPs over 2 slates (781 / 947 / 1,897 / 5,924 single entry, 69,142 20-max).
+// Fitted on 6 Showdown GPPs over 3 slates (781 / 947 / 1,897 / 5,924 single entry, 661 5-max, 69,142 20-max).
 function nearOptimalShare(maxEntries, isShowdown = false, totalEntries = 2000) {
   if (isShowdown) {
-    const s = 0.039 * Math.pow(Math.max(100, totalEntries) / 2000, -0.5) * (maxEntries === 1 ? 1 : 0.35);
+    // multi-entry: 5-max Wildcat (661) fitted 0.65x the single-entry rate, the 20-max (69,142) 0.3x
+    const me = maxEntries === 1 ? 1 : Math.min(1, 0.65 * Math.pow(Math.max(2, maxEntries) / 5, -0.56));
+    const s = 0.039 * Math.pow(Math.max(100, totalEntries) / 2000, -0.5) * me;
     return Math.min(0.15, s);
   }
   // Classic varies a lot by slate: Main Slate 1 fitted 11% single entry / 7% multi; Main Slate 2 (22 teams, flatter
